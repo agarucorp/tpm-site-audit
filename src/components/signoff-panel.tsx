@@ -12,8 +12,11 @@ export function SignoffPanel({
   auditId,
   stage,
   changesRequested,
-  allComplete,
-  coverageOk,
+  stage1Done,
+  stage2Done,
+  marked,
+  total,
+  openFailures,
   comingSoonOk,
   approvedBy,
   approvedAt,
@@ -23,8 +26,11 @@ export function SignoffPanel({
   auditId: string;
   stage: AuditStage;
   changesRequested: boolean;
-  allComplete: boolean;
-  coverageOk: boolean;
+  stage1Done: boolean;
+  stage2Done: boolean;
+  marked: number;
+  total: number;
+  openFailures: number;
   comingSoonOk: boolean;
   approvedBy: string | null;
   approvedAt: Date | null;
@@ -40,7 +46,7 @@ export function SignoffPanel({
 
   if (stage === "APPROVED") {
     return (
-      <div className="panel signoff approved" data-testid="signoff">
+      <div className="side-panel signoff approved" data-testid="signoff">
         <div className="signoff-state ok">Approved</div>
         <div className="kv">
           <span className="muted">Approver</span>
@@ -54,10 +60,14 @@ export function SignoffPanel({
   }
 
   return (
-    <div className="panel signoff" data-testid="signoff">
+    <div className="side-panel signoff" data-testid="signoff">
       <ul className="gate">
-        <li className={allComplete ? "ok" : ""}>All 12 required checks complete (desktop + mobile)</li>
-        <li className={coverageOk ? "ok" : ""}>100% coverage documented on desktop and mobile</li>
+        <li className={stage1Done ? "ok" : ""}>
+          Stage 1: every guide line marked ✓ or ✗ <span className="mono">({marked}/{total})</span>
+        </li>
+        <li className={stage2Done ? "ok" : ""}>
+          Stage 2: every failed line fixed and retested{stage1Done && openFailures > 0 ? ` (${openFailures} open)` : ""}
+        </li>
         <li className={comingSoonOk ? "ok" : ""}>“Coming soon” reasons verified</li>
       </ul>
 
@@ -96,7 +106,7 @@ export function SignoffPanel({
               />
               {mode === "changes" && (
                 <div className="reopen">
-                  <span className="field-label">Reopen checks for retest (optional)</span>
+                  <span className="field-label">Reopen cards for retest (optional)</span>
                   <div className="reopen-grid">
                     {CHECKS.map((c) => (
                       <label key={c.number} className={reopen.includes(c.number) ? "on" : ""}>
@@ -157,7 +167,7 @@ export function SignoffPanel({
       )}
 
       {stage !== "READY_FOR_BREE" && isApprover && (
-        <div className="muted small">Sign-off opens when the Technical PM completes all 12 checks.</div>
+        <div className="muted small">Sign-off opens when every guide line has passed or been fixed and retested.</div>
       )}
 
       {changesRequested && isPm && (
@@ -172,14 +182,14 @@ export function SignoffPanel({
           />
           <button
             className="btn btn-primary"
-            disabled={pending || !allComplete}
+            disabled={pending || !stage2Done}
             onClick={() => run(() => resubmitToBree(auditId, actor, comment), () => setComment(""))}
             data-testid="resubmit"
-            title={allComplete ? "" : "Complete all 12 checks first"}
+            title={stage2Done ? "" : "Fix and retest every failed line first"}
           >
             Resubmit to Bree
           </button>
-          {!allComplete && <div className="muted small">Complete all 12 checks to resubmit.</div>}
+          {!stage2Done && <div className="muted small">Fix and retest every failed line to resubmit.</div>}
         </div>
       )}
       {error && <div className="error">{error}</div>}

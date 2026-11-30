@@ -175,7 +175,7 @@ function ChatPanelInner() {
                 )}
               </div>
             ))}
-            {pending && <div className="msg msg-bot tone-info typing">Applying…</div>}
+            {pending && <div className="msg msg-bot tone-info typing">Working… (a full audit paste takes a moment to analyze)</div>}
           </div>
           <div className="chat-input">
             <textarea

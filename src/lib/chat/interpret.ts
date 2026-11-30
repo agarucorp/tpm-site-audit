@@ -1,43 +1,40 @@
 import { AUDIT_PROMPT } from "../audit-prompt";
 import { CHECKS } from "../checks";
 
-export type DeviceVerdict = "pass" | "fail" | "not_stated";
-
 /** Shape the model must return. Every field is required so the JSON schema can be strict. */
 export type RawInterpretation = {
   site: string | null;
   url: string | null;
   results: {
     check: number;
-    desktop: DeviceVerdict;
-    mobile: DeviceVerdict;
+    line: number;
+    verdict: "pass" | "fail";
     page: string;
     element: string;
     finding: string;
     evidence: string;
     confidence: "high" | "low";
   }[];
-  unclear: { check: number | null; quote: string; why: string }[];
+  unclear: { check: number | null; line: number | null; quote: string; why: string }[];
   comingSoon: { product: string; page: string; reason: string; evidence: string }[];
 };
 
-export type CheckDecision = {
-  check: number;
-  desktop?: boolean;
-  mobile?: boolean;
+export type LineDecision = {
+  checkNumber: number;
+  bullet: number;
   failed: boolean;
   note: string;
   evidence: string;
 };
 
-export type Skipped = { check: number | null; why: string; quote?: string };
+export type Skipped = { checkNumber: number | null; bullet: number | null; why: string; quote?: string };
 
 export type ComingSoonDecision = { product: string; page: string; reason: string; verified: boolean };
 
 export type Interpretation = {
   site?: string;
   url?: string;
-  apply: CheckDecision[];
+  apply: LineDecision[];
   skipped: Skipped[];
   comingSoon: ComingSoonDecision[];
 };
@@ -54,11 +51,11 @@ export const INTERPRETATION_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["check", "desktop", "mobile", "page", "element", "finding", "evidence", "confidence"],
+        required: ["check", "line", "verdict", "page", "element", "finding", "evidence", "confidence"],
         properties: {
           check: { type: "integer" },
-          desktop: { type: "string", enum: ["pass", "fail", "not_stated"] },
-          mobile: { type: "string", enum: ["pass", "fail", "not_stated"] },
+          line: { type: "integer" },
+          verdict: { type: "string", enum: ["pass", "fail"] },
           page: { type: "string" },
           element: { type: "string" },
           finding: { type: "string" },
@@ -72,8 +69,13 @@ export const INTERPRETATION_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["check", "quote", "why"],
-        properties: { check: { type: ["integer", "null"] }, quote: { type: "string" }, why: { type: "string" } },
+        required: ["check", "line", "quote", "why"],
+        properties: {
+          check: { type: ["integer", "null"] },
+          line: { type: ["integer", "null"] },
+          quote: { type: "string" },
+          why: { type: "string" },
+        },
       },
     },
     comingSoon: {
@@ -94,31 +96,33 @@ export const INTERPRETATION_SCHEMA = {
 } as const;
 
 export function systemPrompt(): string {
-  const checks = CHECKS.map((c) => `${c.code} ${c.title}: ${c.rules.join(" ")}`).join("\n");
-  return `You read website audit reports pasted by a Technical PM and extract per-check results. The report may be in English or Spanish, in any layout (prose, lists, Markdown tables).
+  const lines = CHECKS.map(
+    (c) => `${c.code} ${c.title}\n${c.rules.map((r, i) => `  ${c.code}.${i + 1} ${r}`).join("\n")}`,
+  ).join("\n");
+  return `You read website audit reports pasted by a Technical PM and map them onto the lines of an audit guide. The report may be in English or Spanish, in any layout (prose, lists, Markdown tables).
 
-The 12 checks:
-${checks}
+The guide has 12 cards; each card has numbered lines (card.line):
+${lines}
 
-Read the WHOLE paste before answering. Then, for each check, decide whether the paste contains a clear RESULT for it.
+Read the WHOLE paste before answering. Then decide, line by line, whether the paste contains a clear RESULT for that guide line.
 
-A result counts only when the text states a verdict for that specific check about the audited site AND names the page or element it refers to. Verdicts can be written as PASS/FAIL, ✅/❌, "aprobado", "pasa", "ok", "falla", "no pasa", "falló", "reprobado", "works", "broken", etc. Judge the meaning, not the words.
+A result counts only when the text states a verdict about the audited site that addresses THAT line's requirement AND names the page or element. Verdicts can be PASS/FAIL, ✅/❌, "aprobado", "pasa", "ok", "falla", "no pasa", "falló", "reprobado", "works", "broken", etc. Judge the meaning, not the words.
 
-Do NOT report a result when the text is:
-- instructions, the audit prompt itself, a checklist of what to test, or a template (e.g. "For each check, report PASS or FAIL", "Do not pass a check unless…", "No marques como aprobado si…");
-- negated, hypothetical or conditional ("would fail if…", "should not pass", "no debería pasar", "if it fails…");
-- a verdict with no page or element, or a line where the check it belongs to is ambiguous;
-- contradicted elsewhere in the paste.
-Put those in "unclear" (with the check number if known, a short verbatim quote and why) instead of "results". When in doubt, use "unclear".
+Rules:
+- Never mark every line of a card from one overall word ("04: PASS", "Card 3 ok"). A card-level verdict without line-specific detail goes to "unclear".
+- One finding may support several lines only when it explicitly covers each of them.
+- Do NOT report a result for instructions, the audit prompt itself, a checklist or template ("For each check, report PASS or FAIL", "Do not pass a page while…", "No marques…"); negated, hypothetical or conditional text ("would fail if…", "should not pass", "si falla…"); verdicts with no page or element; text where the line it belongs to is ambiguous; or results contradicted elsewhere in the paste.
+- Put those in "unclear" (check and line if known, a short verbatim quote, and why). When in doubt, use "unclear".
 
 For each result:
-- desktop / mobile: "pass" or "fail" only when the text supports it for that device. A verdict stated for the whole check without a device applies to both. "Fails on mobile only" means mobile fail and desktop pass. If a device isn't covered, use "not_stated".
+- check: card number (1-12); line: line number within the card (1-based).
+- verdict: "pass" or "fail".
 - page and element: as written in the paste (empty string if not given).
 - finding: one short sentence of what's wrong (or what was verified), in the paste's language.
-- evidence: a VERBATIM quote (copy exact characters, max ~200 chars) of the line(s) stating the verdict.
+- evidence: a VERBATIM quote (exact characters, max ~200 chars) of the text stating the verdict.
 - confidence: "high" only if you are sure; otherwise "low".
 
-comingSoon: every product the paste lists as "coming soon"/"próximamente"/unavailable, with its page. "reason" must be the reason the paste gives for the label (empty string if none is given; do not invent one). evidence: verbatim quote.
+comingSoon: every product the paste lists as "coming soon"/"próximamente"/unavailable, with its page. "reason" must be the reason the paste gives for the label (empty string if none; never invent one). evidence: verbatim quote.
 
 site / url: the audited site's name and URL if the paste states them, else null.`;
 }
@@ -147,34 +151,58 @@ function quote(s: string, max = 140): string {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 
+// What's left of a quote once the card number/title and verdict words are removed.
+function substance(evidence: string, checkNumber: number): string {
+  const def = CHECKS.find((c) => c.number === checkNumber);
+  let t = normalizeText(evidence);
+  if (def) for (const w of normalizeText(`${def.title} ${def.shortTitle}`).split(" ")) if (w.length > 2) t = t.replaceAll(w, " ");
+  return t
+    .replace(/\b(?:0?\d|1[0-2])(?:\.\d)?\b/g, " ")
+    .replace(/\b(?:pass(?:ed)?|fail(?:ed)?|ok|aprobad[oa]|pasa|paso|falla|fallo|no|result(?:ado)?|check|card)\b/g, " ")
+    .replace(/[^a-z0-9/]+/g, " ")
+    .trim();
+}
+
 /**
- * Deterministic guard over the model's answer. A check is applied only when the model
- * is confident, quotes the paste verbatim, the quote isn't the audit instructions or a
- * conditional, and a page or element is named. Everything else is reported, not applied.
+ * Deterministic guard over the model's answer. A line changes only when the model is
+ * confident, quotes the paste verbatim, the quote isn't the audit instructions or a
+ * conditional, a page or element is named, and no other result contradicts it. One bare
+ * verdict can't mark a whole card. Everything else is reported, not applied.
  */
 export function validateInterpretation(paste: string, raw: RawInterpretation): Interpretation {
   const body = normalizeText(paste);
   const skipped: Skipped[] = [];
-  const candidates: CheckDecision[] = [];
+  const candidates: LineDecision[] = [];
+  const validLine = (c: unknown, l: unknown) => {
+    const def = CHECKS.find((d) => d.number === c);
+    return def && Number.isInteger(l) && (l as number) >= 1 && (l as number) <= def.rules.length ? def : null;
+  };
 
   for (const u of raw.unclear ?? []) {
-    const n = Number.isInteger(u.check) && u.check! >= 1 && u.check! <= 12 ? u.check : null;
-    skipped.push({ check: n, why: u.why || "Not clearly a result.", quote: u.quote ? quote(u.quote) : undefined });
+    const ok = validLine(u.check, u.line);
+    const cardOk = CHECKS.some((d) => d.number === u.check);
+    skipped.push({
+      checkNumber: cardOk ? (u.check as number) : null,
+      bullet: ok ? (u.line as number) - 1 : null,
+      why: u.why || "Not clearly a result.",
+      quote: u.quote ? quote(u.quote) : undefined,
+    });
   }
 
   for (const r of raw.results ?? []) {
-    const check = Number(r.check);
-    if (!Number.isInteger(check) || check < 1 || check > 12) continue;
+    if (!validLine(r.check, r.line)) continue;
+    const checkNumber = r.check;
+    const bullet = r.line - 1;
     const ev = normalizeText(r.evidence ?? "");
     const q = quote(r.evidence ?? "");
-    const skip = (why: string) => skipped.push({ check, why, quote: q || undefined });
+    const skip = (why: string) => skipped.push({ checkNumber, bullet, why, quote: q || undefined });
 
     if (r.confidence !== "high") {
-      skip("Not clearly a result for this check.");
+      skip("Not clearly a result for this line.");
       continue;
     }
-    if (r.desktop === "not_stated" && r.mobile === "not_stated") {
-      skip("No desktop or mobile verdict stated.");
+    if (r.verdict !== "pass" && r.verdict !== "fail") {
+      skip("No verdict stated.");
       continue;
     }
     if (ev.length < 6 || !body.includes(ev)) {
@@ -193,31 +221,39 @@ export function validateInterpretation(paste: string, raw: RawInterpretation): I
       skip("No page or element given for the verdict.");
       continue;
     }
-    const failed = r.desktop === "fail" || r.mobile === "fail";
     const where = [r.page, r.element].map((x) => (x ?? "").trim()).filter(Boolean).join(" — ");
     candidates.push({
-      check,
-      desktop: r.desktop === "not_stated" ? undefined : r.desktop === "pass",
-      mobile: r.mobile === "not_stated" ? undefined : r.mobile === "pass",
-      failed,
+      checkNumber,
+      bullet,
+      failed: r.verdict === "fail",
       note: [where, (r.finding ?? "").trim()].filter(Boolean).join(": "),
       evidence: q,
     });
   }
 
-  const apply: CheckDecision[] = [];
+  // One bare verdict quoted for several lines of a card ("04: PASS") doesn't say which lines.
+  const byQuote = new Map<string, LineDecision[]>();
   for (const c of candidates) {
-    const same = candidates.filter((x) => x.check === c.check);
-    if (same.length === 1) {
-      apply.push(c);
+    const k = `${c.checkNumber}|${normalizeText(c.evidence)}`;
+    byQuote.set(k, [...(byQuote.get(k) ?? []), c]);
+  }
+  const bare = new Set<LineDecision>();
+  for (const group of byQuote.values()) {
+    if (group.length > 1 && substance(group[0].evidence, group[0].checkNumber).length < 25) group.forEach((g) => bare.add(g));
+  }
+
+  const apply: LineDecision[] = [];
+  for (const c of candidates) {
+    if (bare.has(c)) {
+      skipped.push({ checkNumber: c.checkNumber, bullet: c.bullet, why: "One card-level verdict doesn't say which line it covers.", quote: c.evidence });
       continue;
     }
+    const same = candidates.filter((x) => x.checkNumber === c.checkNumber && x.bullet === c.bullet && !bare.has(x));
     if (same[0] !== c) continue;
-    const devicesAgree = same.every((x) => x.desktop === same[0].desktop && x.mobile === same[0].mobile);
-    if (devicesAgree) {
-      apply.push({ ...c, note: same.map((x) => x.note).filter(Boolean).join("\n") });
+    if (same.every((x) => x.failed === c.failed)) {
+      apply.push({ ...c, note: [...new Set(same.map((x) => x.note).filter(Boolean))].join("\n") });
     } else {
-      skipped.push({ check: c.check, why: "The paste gives conflicting results for this check.", quote: c.evidence });
+      skipped.push({ checkNumber: c.checkNumber, bullet: c.bullet, why: "The paste gives conflicting results for this line.", quote: c.evidence });
     }
   }
 
@@ -234,7 +270,7 @@ export function validateInterpretation(paste: string, raw: RawInterpretation): I
     comingSoon.push({ product, page: (item.page ?? "").trim(), reason: verified ? reason : "", verified });
   }
 
-  apply.sort((a, b) => a.check - b.check);
+  apply.sort((a, b) => a.checkNumber - b.checkNumber || a.bullet - b.bullet);
   return {
     site: raw.site?.trim() || undefined,
     url: raw.url?.trim() || undefined,

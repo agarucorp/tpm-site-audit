@@ -1,18 +1,15 @@
-import type { AuditStage, CheckStatus } from "@prisma/client";
+import type { AuditStage, Mark } from "@prisma/client";
+import { CHECKS } from "../checks";
 
-export type Device = "desktop" | "mobile";
+/** checkNumber + 0-based bullet index. */
+export type LineRef = { checkNumber: number; bullet: number };
 
 export type Command =
   | { kind: "help" }
   | { kind: "create"; siteName: string; url: string }
-  | {
-      kind: "mark";
-      checks: number[];
-      status: CheckStatus;
-      device?: Device;
-      note?: string;
-      rest: string;
-    }
+  | { kind: "mark"; lines: LineRef[]; mark: Mark | null; note?: string; rest: string }
+  | { kind: "retest"; lines: LineRef[]; mark: Mark; note?: string; rest: string }
+  | { kind: "card-only"; cards: number[] }
   | { kind: "move"; target: AuditStage; rest: string }
   | { kind: "approve"; rest: string; comment?: string };
 
@@ -39,38 +36,46 @@ function parseStage(s: string): AuditStage | null {
   return null;
 }
 
-function parseCheckList(s: string): number[] | null {
-  if (/^(all|todos|todas)\b/.test(s)) return Array.from({ length: 12 }, (_, i) => i + 1);
-  const out = new Set<number>();
-  for (const part of s.split(/\s*(?:,|\by\b|\band\b|&|\s)\s*/).filter(Boolean)) {
-    const range = part.match(/^(\d{1,2})\s*[-\u2013]\s*(\d{1,2})$/);
-    if (range) {
-      for (let i = Number(range[1]); i <= Number(range[2]); i++) out.add(i);
-    } else if (/^\d{1,2}$/.test(part)) out.add(Number(part));
-    else return null;
+// "04.2", "4.2", "04.1-3", separated by commas, spaces, "and", "y".
+const REF = "\\d{1,2}\\.\\d(?:\\s*-\\s*\\d)?";
+const REFS = `${REF}(?:\\s*(?:,|&|\\band\\b|\\by\\b|\\s)\\s*${REF})*`;
+
+function parseRefs(s: string): LineRef[] | null {
+  const out: LineRef[] = [];
+  for (const m of s.matchAll(/(\d{1,2})\.(\d)(?:\s*-\s*(\d))?/g)) {
+    const checkNumber = Number(m[1]);
+    const def = CHECKS.find((c) => c.number === checkNumber);
+    if (!def) return null;
+    const from = Number(m[2]);
+    const to = m[3] ? Number(m[3]) : from;
+    if (from < 1 || to < from || to > def.rules.length) return null;
+    for (let b = from; b <= to; b++) out.push({ checkNumber, bullet: b - 1 });
   }
-  const nums = [...out].filter((n) => n >= 1 && n <= 12);
-  return nums.length ? nums.sort((a, b) => a - b) : null;
+  return out.length ? out : null;
 }
 
-// Verdicts accepted in an explicit command, e.g. "mark 04 fail" / "marcar 04 no pasa".
-const VERDICT =
-  "no pasa|no paso|pass(?:ed)?|ok|aprobad[oa]|pasa|paso|fail(?:ed)?|falla|fallo|fallad[oa]|fallid[oa]|reprobad[oa]|desaprobad[oa]|retest|re-test|pending|pendiente";
+const FAIL_WORDS = "no pasa|no paso|fail(?:ed)?|falla|fallo|fallad[oa]|fallid[oa]|reprobad[oa]|desaprobad[oa]|cross|x|✗";
+const PASS_WORDS = "pass(?:ed)?|ok|done|aprobad[oa]|pasa|paso|hecho|check|✓";
+const CLEAR_WORDS = "clear|unmark|pending|pendiente|borrar|desmarcar";
+const VERDICT = `${FAIL_WORDS}|${PASS_WORDS}|${CLEAR_WORDS}`;
 
-function verdictStatus(word: string): CheckStatus | null {
-  const w = word.replace(/\s+/g, " ");
-  if (/^(no pasa|no paso|fail|falla|fallo|fallad|fallid|reprobad|desaprobad)/.test(w)) return "FAIL";
-  if (/^(pass|ok|aprobad|pasa|paso)/.test(w)) return "PASS";
-  if (/^(retest|re-test)/.test(w)) return "RETEST";
-  if (/^(pending|pendiente)/.test(w)) return "PENDING";
-  return null;
+function verdictMark(word: string): Mark | null | undefined {
+  if (new RegExp(`^(?:${FAIL_WORDS})$`).test(word)) return "CROSS";
+  if (new RegExp(`^(?:${PASS_WORDS})$`).test(word)) return "CHECK";
+  if (new RegExp(`^(?:${CLEAR_WORDS})$`).test(word)) return null;
+  return undefined;
 }
 
-const LIST = "(?:all|todos|todas|\\d{1,2})(?:\\s*(?:,|-|\\u2013|\\band\\b|\\by\\b|&|\\s)\\s*\\d{1,2})*";
+function splitNote(tail: string): { note?: string; rest: string } {
+  const m = tail.match(/\s*[:\u2014]\s*(.+)$|\s+-\s+(.+)$/);
+  if (!m) return { rest: tail.trim() };
+  return { note: (m[1] ?? m[2]).trim(), rest: tail.slice(0, m.index).trim() };
+}
 
 /**
  * Parses one explicit command line. Only whole-line matches count, so text that merely
- * contains "pass" or "fail" is never treated as a command.
+ * contains "pass" or "fail" is never treated as a command. Marks always name a guide line
+ * (04.2); a bare card number is refused so one word never marks a whole card.
  */
 export function parseCommand(input: string): Command | null {
   const raw = input.trim().replace(/\s+/g, " ");
@@ -78,7 +83,7 @@ export function parseCommand(input: string): Command | null {
   if (/^(help|ayuda|\?|commands|comandos)$/.test(text)) return { kind: "help" };
 
   const create = raw.match(
-    /^(?:create|new|add|crear|crea|nueva|nuevo|agregar|agrega|añadir)\s+(?:an?\s+|una?\s+)?(?:new\s+|nueva\s+)?(?:client|audit|site|cliente|auditor[ií]a|sitio)\s*:?\s+(.+)$/i,
+    /^(?:create|new|add|crear|crea|nueva|nuevo|agregar|agrega|añadir)\s+(?:an?\s+|una?\s+)?(?:new\s+|nueva\s+)?(?:client|audit|site|project|cliente|auditor[ií]a|sitio|proyecto)\s*:?\s+(.+)$/i,
   );
   if (create) {
     let rest = create[1];
@@ -92,36 +97,42 @@ export function parseCommand(input: string): Command | null {
     return { kind: "create", siteName, url: url?.[1] ?? "" };
   }
 
+  const retest = text.match(
+    new RegExp(`^(fixed|arreglad[oa]|corregid[oa]|retest(?:ed)? ok|retest pass|still failing|sigue fallando|retest fail(?:ed)?)\\s+(?:lines?\\s+|lineas?\\s+)?(${REFS})\\b(.*)$`),
+  );
+  if (retest) {
+    const lines = parseRefs(retest[2]);
+    const failing = /^(still|sigue|retest fail)/.test(retest[1]);
+    if (lines) {
+      const { note, rest } = splitNote(raw.slice(raw.length - retest[3].length));
+      return { kind: "retest", lines, mark: failing ? "CROSS" : "CHECK", note, rest };
+    }
+  }
+
+  const mark = text.match(
+    new RegExp(`^(?:mark|set|marcar|marca|marque|poner|pon)?\\s*(?:lines?\\s+|lineas?\\s+)?(${REFS})\\s+(?:as\\s+|to\\s+|como\\s+|en\\s+)?(${VERDICT})(?=\\s|:|$|,)(.*)$`),
+  );
+  if (mark) {
+    const lines = parseRefs(mark[1]);
+    const value = verdictMark(mark[2]);
+    if (lines && value !== undefined) {
+      const { note, rest } = splitNote(raw.slice(raw.length - mark[3].length));
+      return { kind: "mark", lines, mark: value, note, rest };
+    }
+  }
+
+  const cardOnly = text.match(
+    new RegExp(`^(?:mark|set|marcar|marca)?\\s*(?:checks?\\s+|cards?\\s+)?#?((?:all|todos|\\d{1,2})(?:\\s*(?:,|-|\\band\\b|\\by\\b|\\s)\\s*\\d{1,2})*)\\s+(?:as\\s+|como\\s+)?(?:${VERDICT})\\b`),
+  );
+  if (cardOnly) {
+    const nums = [...cardOnly[1].matchAll(/\d{1,2}/g)].map((m) => Number(m[0])).filter((n) => n >= 1 && n <= 12);
+    return { kind: "card-only", cards: nums.length ? nums : [] };
+  }
+
   const move = raw.match(/^(?:move|mover|mueve|pasar|pasa)\s+(?:(?:the\s+)?card\s+|(?:la\s+)?tarjeta\s+)?(.*?)\s*(?:\bto\b|\ba\b|->|→)\s+(.+)$/i);
   if (move && !/^\d/.test(move[1])) {
     const target = parseStage(fold(move[2]));
     if (target) return { kind: "move", target, rest: move[1] };
-  }
-
-  const mark =
-    text.match(
-      new RegExp(
-        `^(?:mark|set|marcar|marca|marque|poner|pon)?\\s*(?:checks?|chequeos?|controles|control)?\\s*#?(${LIST})\\s+(?:as\\s+|to\\s+|como\\s+|en\\s+)?(${VERDICT})\\b(.*)$`,
-      ),
-    ) ?? text.match(new RegExp(`^(pass|fail|retest|pending)\\s+(?:checks?\\s*)?#?(${LIST})\\b(.*)$`));
-  if (mark) {
-    const swapped = /^(pass|fail|retest|pending)$/.test(mark[1]);
-    const list = parseCheckList(swapped ? mark[2] : mark[1]);
-    const status = verdictStatus(swapped ? mark[1] : mark[2]);
-    const tailStart = raw.length - (mark[3] ?? "").length;
-    let tail = raw.slice(tailStart).trimStart();
-    let device: Device | undefined;
-    const dev = fold(tail).match(/^\s*(?:on\s+|for\s+|en\s+(?:el\s+)?|in\s+)?(desktop|escritorio|mobile|movil|celular|both|ambos)\b/);
-    if (dev) {
-      const d = dev[1];
-      if (d === "desktop" || d === "escritorio") device = "desktop";
-      else if (d === "mobile" || d === "movil" || d === "celular") device = "mobile";
-      tail = tail.slice(dev[0].length);
-    }
-    const noteMatch = tail.match(/\s*[:\u2014]\s*(.+)$|\s+-\s+(.+)$/);
-    const note = noteMatch ? (noteMatch[1] ?? noteMatch[2]).trim() : undefined;
-    const rest = noteMatch ? tail.slice(0, noteMatch.index) : tail;
-    if (list && status) return { kind: "mark", checks: list, status, device, note, rest };
   }
 
   const approve =
@@ -147,7 +158,7 @@ export function parseCommands(text: string): Command[] | null {
 
 /**
  * True when a message should go to the paste interpreter rather than be rejected as
- * an unknown command. This only routes the message; it never changes a check.
+ * an unknown command. This only routes the message; it never changes a line.
  */
 export function looksLikeAuditPaste(text: string): boolean {
   const lines = text.split("\n").filter((l) => l.trim());
@@ -167,12 +178,13 @@ export function siteHints(text: string): { site?: string; url?: string } {
   return out;
 }
 
-export const HELP_TEXT = `Paste the full audit result and I'll read it, apply only the checks it clearly reports (verdict + page or element), and list anything I left alone. Spanish or English.
+export const HELP_TEXT = `Paste the full audit result (English or Spanish). I read all of it, then mark only the guide lines it clearly reports (verdict + quote + page or element) and list everything I left alone.
 
-Commands (English or Spanish):
-• create audit Acme Health https://acme.com   ·   crear auditoría Acme https://acme.com
-• mark 04 fail mobile: dosing table in FAQ   ·   marcar 04 falla móvil: dosis en FAQ
-• mark 01-12 pass   ·   marcar 07 aprobado escritorio   ·   05 retest
-• move Acme Health to fix & retest   ·   mover Acme a listo
-• approve Acme Health: looks good   ·   aprobar Acme
-Add the site name to target another audit; otherwise the open audit is used.`;
+Commands name a guide line: card.line, e.g. 04.2 = card 04, second line.
+• 04.2 fail: dosing in FAQ image on /faq   ·   marcar 04.2 falla: dosis en /faq
+• 01.1-3 pass   ·   04.1, 04.3 ok   ·   04.2 clear
+• fixed 04.2: image replaced, retested OK   ·   arreglado 04.2: …   ·   still failing 04.2
+• create audit Acme https://acme.com   ·   crear auditoría Acme https://acme.com
+• move Acme to ready for Bree (resubmit)   ·   mover Acme a listo
+• approve Acme: looks good   ·   aprobar Acme
+Add the client name to target another audit; otherwise the open audit is used.`;

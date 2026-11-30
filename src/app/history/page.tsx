@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { getHistory } from "@/lib/queries";
-import { getCheck } from "@/lib/checks";
-import { STATUS_LABEL, isCheckComplete } from "@/lib/workflow";
+import { bulletRef, CHECKS } from "@/lib/checks";
+import { cardLines } from "@/lib/workflow";
 import { formatDate, formatDateTime, hostOf, hrefOf } from "@/lib/format";
 
 type Search = { q?: string; client?: string; from?: string; to?: string };
@@ -100,49 +100,42 @@ export default async function HistoryPage({ searchParams }: { searchParams: Prom
                   </Link>
                 </div>
 
-                <table className="table compact">
+                <table className="table compact" data-testid="history-lines">
                   <thead>
                     <tr>
-                      <th>Check</th>
-                      <th className="c">Desktop</th>
-                      <th className="c">Mobile</th>
-                      <th>Status</th>
+                      <th>Guide line</th>
+                      <th className="c">Stage 1</th>
+                      <th className="c">Stage 2</th>
+                      <th>What failed</th>
                       <th>Owner</th>
-                      <th>Notes</th>
+                      <th>Retest result</th>
                       <th>Screenshots</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {a.checks
-                      .sort((x, y) => x.checkNumber - y.checkNumber)
-                      .map((c) => {
-                        const def = getCheck(c.checkNumber);
-                        return (
-                          <tr key={c.id}>
-                            <td>
-                              <span className="mono muted">{def.code}</span> {def.title}
-                            </td>
-                            <td className="c">{c.desktopPass ? "✓" : "—"}</td>
-                            <td className="c">{c.mobilePass ? "✓" : "—"}</td>
-                            <td>
-                              <span className={`status-tag s-${c.status.toLowerCase()}`}>
-                                {isCheckComplete(c) ? "Complete" : STATUS_LABEL[c.status]}
-                              </span>
-                            </td>
-                            <td>{c.owner || "—"}</td>
-                            <td className="muted">{c.notes || "—"}</td>
-                            <td>
-                              {c.screenshotLinks.length === 0
-                                ? "—"
-                                : c.screenshotLinks.map((l, i) => (
-                                    <a key={i} href={hrefOf(l)} target="_blank" rel="noreferrer" className="link small">
-                                      [{i + 1}]{" "}
-                                    </a>
-                                  ))}
-                            </td>
-                          </tr>
-                        );
-                      })}
+                    {CHECKS.flatMap((def) =>
+                      cardLines(a.marks, def.number).map((l) => (
+                        <tr key={`${def.number}-${l.bullet}`} className={`hl hl-${l.state}`}>
+                          <td>
+                            <span className="mono muted">{bulletRef(def.number, l.bullet)}</span> {l.text}
+                          </td>
+                          <td className="c">{l.mark?.firstPass === "CHECK" ? "✓" : l.mark?.firstPass === "CROSS" ? "✗" : "—"}</td>
+                          <td className="c">{l.mark?.retest === "CHECK" ? "✓ fixed" : l.mark?.retest === "CROSS" ? "✗" : "—"}</td>
+                          <td className="muted">{l.mark?.finding || "—"}</td>
+                          <td>{l.mark?.owner || "—"}</td>
+                          <td className="muted">{l.mark?.retestResult || "—"}</td>
+                          <td>
+                            {!l.mark?.screenshotLinks.length
+                              ? "—"
+                              : l.mark.screenshotLinks.map((link, i) => (
+                                  <a key={i} href={hrefOf(link)} target="_blank" rel="noreferrer" className="link small">
+                                    [{i + 1}]{" "}
+                                  </a>
+                                ))}
+                          </td>
+                        </tr>
+                      )),
+                    )}
                   </tbody>
                 </table>
 
