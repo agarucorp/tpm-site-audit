@@ -4,29 +4,33 @@ Internal tool for the **Technical PM Quality Standard — "The site audit"** (wh
 Technical PM audits. Bree approves.
 
 - **Board** (Kanban, one card per client site): `In audit` → `Fix & retest` → `Ready for Bree` → `Approved`.
-- **Audit detail**: client, URL, audit date and the guide's 3-step process:
-  1. **Document coverage** – log tested pages/buttons and confirm 100% coverage on desktop and mobile.
-  2. **Fix + retest** – the 12 required checks, each with separate Desktop / Mobile checkboxes, status
-     (Pending / Fail / Retest / Pass), owner, notes, screenshot links and retest result.
-  3. **Bree sign-off** – Approve, or Request changes with a comment (optionally reopening checks).
-- **Coming soon** items with their verified reason, shown on the card and in the sign-off.
-- **History**: approved audits with the full checklist, dates, approver and comments; search + filter by client and approval date.
-- **Guide**: the source guide rendered in-app.
+- **Audit detail: the guide is the tracker.** Each project shows the guide's 12 cards as sticky notes, with every
+  bullet (37 lines) verbatim from the PDF. Each line has two controls: **✓ done** (line struck through) and
+  **✗ failed** (line stays red, card stays pending). A card is complete once every line is marked ✓ or ✗.
+  The three stages in the header follow the lines; they aren't cards:
+  1. **Stage 1 – first pass**: complete only when all 37 lines are marked ✓ or ✗.
+  2. **Stage 2 – fix + retest**: each ✗ line keeps its evidence (what failed, owner, screenshots, retest result) and is
+     marked **✓ Fixed** (needs a retest result) or **✗ Still failing**. The stage-1 mark is kept as history.
+  3. **Stage 3 – Bree sign-off**: Approve, or Request changes with a comment (optionally reopening cards for retest).
+  A finished project still shows what failed in stage 1 and what was fixed in stage 2.
+- **Coming soon** items with their verified reason, inside card 12 and in the sign-off gate.
+- **History**: approved audits with every guide line (stage 1 ✓/✗, stage 2 fix, finding, owner, retest, screenshots),
+  dates, approver and comments; search + filter by client and approval date.
 - **Audit prompt** (top bar, and in each audit with `Site:` / `URL:` prepended): a short prompt to paste into the
   site's Lovable project, with a Copy button. Text lives in [`src/lib/audit-prompt.ts`](src/lib/audit-prompt.ts).
 - **Audit chat** (bottom-right), English or Spanish ([`src/lib/chat/`](src/lib/chat/)):
   - **Pasted audits are read, not keyword-scanned.** The whole paste goes to a model (`OPENAI_API_KEY`), which returns
-    per-check results with a verbatim quote. A server-side guard (`validateInterpretation`) then applies a check only when
-    the model is confident, the quote is really in the paste, it isn't the audit instructions or a condition
-    ("do not pass…", "si falla…"), and a page or element is named. Everything else is listed as *left unchanged* with the
-    reason. Coming-soon items are verified only when the paste gives a reason. Without `OPENAI_API_KEY` the chat says
-    so and changes nothing.
-  - Explicit commands work without a model: `mark 04 fail mobile: dosing in FAQ` / `marcar 04 falla móvil: …` ·
-    `mark 01-12 pass` · `04 no pasa` · `move Acme to fix & retest` / `mover Acme a listo` ·
-    `create audit Acme https://acme.com` / `crear auditoría …` · `approve Acme` / `aprobar Acme` (Approver role) ·
-    `help` / `ayuda`. Only whole-line commands count.
-- **Checkboxes**: on each check, ticking **Desktop** and **Mobile** sets it to **Pass** (if the guide's prerequisites are met);
-  unticking either moves it off Pass to **Retest**.
+    per-line results (card + line, verdict, page, element, verbatim quote). A server-side guard
+    (`validateInterpretation`) then changes a line only when the model is confident, the quote is really in the paste,
+    it isn't the audit instructions or a condition ("do not pass…", "si falla…"), and a page or element is named.
+    Conflicting results for one line, and one card-level word ("04: PASS") spread over several lines, are not applied.
+    Everything else is listed as *left unmarked* with the reason. Coming-soon items are verified only when the paste
+    gives a reason. Without `OPENAI_API_KEY` the chat says so and changes nothing.
+  - Explicit commands work without a model, by line (`card.line`): `04.2 fail: dosing in FAQ` /
+    `marcar 04.2 falla: …` · `01.1-3 pass` · `04.2 clear` · `fixed 04.2: replaced image, retested OK` /
+    `arreglado 04.2: …` · `still failing 04.2` · `move Acme to ready` (resubmit) · `create audit Acme https://acme.com` /
+    `crear auditoría …` · `approve Acme` / `aprobar Acme` (Approver role) · `help` / `ayuda`.
+    `mark 04 pass` (a whole card) is refused. Only whole-line commands count.
 
 All check text comes verbatim from the guide in [`src/lib/checks.ts`](src/lib/checks.ts).
 
@@ -34,12 +38,12 @@ All check text comes verbatim from the guide in [`src/lib/checks.ts`](src/lib/ch
 
 | Rule | Where |
 | --- | --- |
-| A check is complete only when its status is **Pass** and both **Desktop** and **Mobile** are checked. Pass is rejected otherwise; unchecking a device on a passed check sets it back to **Retest**. | `src/lib/workflow.ts`, `src/lib/actions.ts` |
-| Check 01 (100% of buttons + CTAs) can only pass when the coverage log has rows and every row is tested on desktop and mobile. | `passBlocker()` |
-| Check 12 ("Coming soon" review) can only pass when every coming-soon item has a reason and is verified. | `passBlocker()` |
-| Any Fail/Retest moves a card from `In audit` to `Fix & retest`. | `deriveStage()` |
-| All 12 checks complete → card moves to `Ready for Bree` automatically; if a check regresses it moves back to `Fix & retest`. | `deriveStage()` |
-| Request changes (comment required) → `Fix & retest`; the card stays there until the PM clicks **Resubmit to Bree** with all 12 checks complete. | `requestChanges()`, `resubmitToBree()` |
+| A line is marked ✓ or ✗ in stage 1. Once it has a stage-2 result its stage-1 mark is locked as history. | `markLine()` |
+| A card is complete when every line is marked; any ✗ keeps it *Pending fix* until fixed and retested. | `cardState()` |
+| All 37 lines marked → `Fix & retest` (stage 2). Before that the card stays `In audit`. | `deriveStage()` |
+| ✓ Fixed needs a retest result. Every ✗ line fixed + coming-soon reasons verified → `Ready for Bree`. | `markLine()`, `deriveStage()` |
+| Request changes (comment required) → `Fix & retest`, optionally reopening cards; the card stays there until the PM clicks **Resubmit to Bree** with every line resolved. | `requestChanges()`, `resubmitToBree()` |
+| The board column is derived from the lines, so audits saved under the old checklist model display correctly without a data migration. | `src/app/page.tsx` |
 | Approved audits are read-only and appear in History. | `assertEditable()` |
 
 ### Roles (no login)
@@ -118,9 +122,9 @@ npm run build && npm start        # in one terminal
 npm run test:e2e                  # in another (BASE_URL defaults to http://localhost:3000)
 ```
 
-It creates an audit and walks the full flow: guard rails, coverage, a failure with owner/notes/screenshot/retest,
-a verified coming-soon item, all 12 checks → Ready for Bree, a regression and back, Bree's inbox,
-Request changes → Fix & retest → Resubmit, Approve, and History search/filters. Screenshots go to `e2e/output/`.
+It creates an audit and walks the full flow: ✓/✗ on guide lines, card completion, evidence on a failed line, a verified
+coming-soon item, all 37 lines → Fix & retest, fix + retest → Ready for Bree, Request changes reopening a card →
+Resubmit, Approve, History, and the chat (no-key paste changes nothing, line commands, card-wide verdict refused).
 
 ## Deploy to Vercel + Neon
 

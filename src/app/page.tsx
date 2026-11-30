@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { getBoardAudits } from "@/lib/queries";
-import { STAGES } from "@/lib/workflow";
+import { deriveStage, STAGES } from "@/lib/workflow";
 import { AuditCard } from "@/components/audit-card";
 import { NewAuditButton } from "@/components/new-audit";
 import { GUIDE } from "@/lib/checks";
@@ -17,8 +17,8 @@ export default async function BoardPage() {
           <div className="eyebrow mono">{GUIDE.subtitle}</div>
           <h1>Site audits</h1>
           <p className="muted">
-            {GUIDE.intro} Cards move to <strong>Ready for Bree</strong> automatically once all 12 checks pass on
-            desktop and mobile.
+            {GUIDE.intro} Each project tracks the guide itself: every line gets ✓ or ✗ in the first pass, failures are
+            fixed and retested, then the card moves to <strong>Ready for Bree</strong>.
           </p>
         </div>
         <NewAuditButton />
@@ -26,7 +26,7 @@ export default async function BoardPage() {
 
       <div className="board">
         {STAGES.map((stage) => {
-          let items = audits.filter((a) => a.stage === stage.id);
+          let items = audits.filter((a) => deriveStage(a) === stage.id);
           const total = items.length;
           if (stage.id === "APPROVED") {
             items = items

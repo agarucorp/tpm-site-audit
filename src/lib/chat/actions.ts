@@ -1,13 +1,13 @@
 "use server";
 
-import type { Audit, AuditStage, CheckResult, CheckStatus } from "@prisma/client";
+import type { Audit, AuditStage, BulletMark, Mark } from "@prisma/client";
 import { prisma } from "../db";
-import { getCheck } from "../checks";
-import { allChecksComplete, passBlocker, STAGE_LABEL, STATUS_LABEL } from "../workflow";
+import { bulletRef, getCheck } from "../checks";
+import { lineState, LINE_LABEL, STAGE_LABEL, summarize } from "../workflow";
 import { actorName, refresh, syncStage, type Actor } from "../stage";
 import { approveAudit, createAudit } from "../actions";
 import { hostOf } from "../format";
-import { fold, HELP_TEXT, looksLikeAuditPaste, parseCommands, siteHints, type Command } from "./parse";
+import { fold, HELP_TEXT, looksLikeAuditPaste, parseCommands, siteHints, type Command, type LineRef } from "./parse";
 import { validateInterpretation, type Interpretation } from "./interpret";
 import { interpretWithModel, MODEL_KEY_ENV, modelConfigured } from "./model";
 
@@ -67,87 +67,96 @@ async function resolveAudit(
   return { error: "Which site? Open the audit card first, or include the client name." };
 }
 
-function checkLabel(n: number) {
-  const c = getCheck(n);
-  return `${c.code} ${c.shortTitle}`;
+function lineLabel(checkNumber: number, bullet: number) {
+  const text = getCheck(checkNumber).rules[bullet] ?? "";
+  return `${bulletRef(checkNumber, bullet)} ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`;
 }
 
-function devices(c: Pick<CheckResult, "desktopPass" | "mobilePass">) {
-  return `Desktop ${c.desktopPass ? "✓" : "✗"} · Mobile ${c.mobilePass ? "✓" : "✗"}`;
-}
+type Phase = "first" | "retest";
 
-/** Writes one check, keeping the guide's Pass prerequisites. Returns a confirmation line. */
-async function writeCheck(
+/**
+ * Writes one guide line. Stage 1 marks stay as history once a line is retested; a stage-2
+ * mark needs stage 1 done and a line that failed. Returns a confirmation line or an error.
+ */
+async function writeLine(
   auditId: string,
-  n: number,
-  next: { desktopPass: boolean; mobilePass: boolean; status: CheckStatus; notes?: string },
-  replies: ChatReply[],
-) {
-  let status = next.status;
-  if (status === "PASS") {
-    const [coverage, comingSoon] = await Promise.all([
-      prisma.coverageItem.findMany({ where: { auditId } }),
-      prisma.comingSoonItem.findMany({ where: { auditId } }),
-    ]);
-    const blocker = passBlocker(n, next, coverage, comingSoon);
-    if (blocker) {
-      status = "RETEST";
-      replies.push(info(`${checkLabel(n)} kept at Retest: ${blocker}`));
-    }
+  ref: LineRef,
+  phase: Phase,
+  mark: Mark | null,
+  extra: { finding?: string; retestResult?: string },
+  marks: BulletMark[],
+): Promise<{ ok: string } | { error: string }> {
+  const { checkNumber, bullet } = ref;
+  const label = lineLabel(checkNumber, bullet);
+  const current = marks.find((m) => m.checkNumber === checkNumber && m.bullet === bullet);
+  const key = { auditId_checkNumber_bullet: { auditId, checkNumber, bullet } };
+  if (phase === "first") {
+    if (current?.retest) return { error: `${label}: already retested in stage 2; first-pass mark kept.` };
+    const finding = extra.finding?.trim();
+    const data = { firstPass: mark, ...(finding ? { finding } : {}) };
+    const saved = await prisma.bulletMark.upsert({ where: key, create: { auditId, checkNumber, bullet, ...data }, update: data });
+    if (current) marks[marks.indexOf(current)] = saved;
+    else marks.push(saved);
+    return { ok: `${label} → ${LINE_LABEL[lineState(saved)]}` };
   }
-  const updated = await prisma.checkResult.update({
-    where: { auditId_checkNumber: { auditId, checkNumber: n } },
-    data: {
-      desktopPass: next.desktopPass,
-      mobilePass: next.mobilePass,
-      status,
-      ...(next.notes !== undefined && next.notes.trim() ? { notes: next.notes.trim() } : {}),
-    },
-  });
-  return `${checkLabel(n)} → ${STATUS_LABEL[updated.status]} (${devices(updated)})`;
+  if (!summarize(marks).stage1Done) return { error: `${label}: stage 2 opens when every guide line is marked ✓ or ✗.` };
+  const state = lineState(current);
+  if (state === "open" || state === "passed") return { error: `${label}: didn't fail, nothing to retest.` };
+  const retestResult = extra.retestResult?.trim() || current?.retestResult || "";
+  if (mark === "CHECK" && !retestResult) return { error: `${label}: add the retest result, e.g. “fixed ${bulletRef(checkNumber, bullet)}: replaced image, retested OK”.` };
+  const saved = await prisma.bulletMark.update({ where: key, data: { retest: mark, retestResult } });
+  marks[marks.indexOf(current!)] = saved;
+  return { ok: `${label} → ${LINE_LABEL[lineState(saved)]}` };
 }
 
 async function applyInterpretation(audit: AuditRef, result: Interpretation, replies: ChatReply[]) {
-  const current = new Map(
-    (await prisma.checkResult.findMany({ where: { auditId: audit.id } })).map((c) => [c.checkNumber, c]),
-  );
+  const marks = await prisma.bulletMark.findMany({ where: { auditId: audit.id } });
   const changed: string[] = [];
+  const refused: string[] = [];
   for (const d of result.apply) {
-    const c = current.get(d.check);
-    if (!c) continue;
-    const desktopPass = d.desktop ?? c.desktopPass;
-    const mobilePass = d.mobile ?? c.mobilePass;
-    const status: CheckStatus = d.failed
-      ? "FAIL"
-      : desktopPass && mobilePass
-        ? "PASS"
-        : c.status === "PASS"
-          ? "RETEST"
-          : c.status;
-    const notes = d.note && !c.notes.includes(d.note) ? [c.notes, d.note].filter(Boolean).join("\n") : undefined;
-    const line = await writeCheck(audit.id, d.check, { desktopPass, mobilePass, status, notes }, replies);
-    changed.push(`• ${line}\n   Why: “${d.evidence}”`);
+    const ref = { checkNumber: d.checkNumber, bullet: d.bullet };
+    const current = marks.find((m) => m.checkNumber === d.checkNumber && m.bullet === d.bullet);
+    const verdict: Mark = d.failed ? "CROSS" : "CHECK";
+    const state = lineState(current);
+    const stage1 = !summarize(marks).stage1Done && !current?.retest;
+    let res: { ok: string } | { error: string };
+    if (state === "open" || stage1) {
+      if (current?.firstPass === verdict) continue;
+      res = await writeLine(audit.id, ref, "first", verdict, { finding: d.failed ? d.note : undefined }, marks);
+    } else if (verdict === "CHECK" && (state === "passed" || state === "fixed")) {
+      continue;
+    } else if (verdict === "CROSS" && (state === "failed" || state === "reopened")) {
+      continue;
+    } else if (state === "passed") {
+      res = { error: `${lineLabel(d.checkNumber, d.bullet)}: passed in stage 1; reopen it from Bree's review, not from a paste.` };
+    } else {
+      res = await writeLine(audit.id, ref, "retest", verdict, { retestResult: d.failed ? undefined : d.note || d.evidence }, marks);
+    }
+    if ("ok" in res) changed.push(`• ${res.ok}\n   Why: “${d.evidence}”`);
+    else refused.push(`• ${res.error}`);
   }
 
-  if (changed.length) {
-    replies.unshift(ok(`${audit.siteName}: changed ${changed.length} check(s) from the paste\n${changed.join("\n")}`));
-  } else {
-    replies.unshift(
-      info(`${audit.siteName}: no checks changed. I didn't find a clear result (a verdict plus the page or element) for any check.`),
-    );
-  }
+  replies.unshift(
+    changed.length
+      ? ok(`${audit.siteName}: changed ${changed.length} guide line(s) from the paste\n${changed.join("\n")}`)
+      : info(`${audit.siteName}: no guide lines changed. I didn't find a new, clear result (verdict + quote + page or element) for any line.`),
+  );
+  if (refused.length) replies.push(err(`Not applied:\n${refused.join("\n")}`));
 
   const seen = new Set<string>();
   const left = result.skipped
     .filter((s) => {
-      const k = `${s.check}|${s.why}|${s.quote}`;
+      const k = `${s.checkNumber}|${s.bullet}|${s.why}|${s.quote}`;
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     })
-    .slice(0, 15)
-    .map((s) => `• ${s.check ? checkLabel(s.check) : "Line"}: ${s.why}${s.quote ? ` (“${s.quote}”)` : ""}`);
-  if (left.length) replies.push(info(`Left unchanged — not clear enough:\n${left.join("\n")}`));
+    .slice(0, 20)
+    .map((s) => {
+      const where = s.checkNumber && s.bullet !== null ? lineLabel(s.checkNumber, s.bullet) : s.checkNumber ? `${getCheck(s.checkNumber).code} ${getCheck(s.checkNumber).shortTitle}` : "Line";
+      return `• ${where}: ${s.why}${s.quote ? ` (“${s.quote}”)` : ""}`;
+    });
+  if (left.length) replies.push(info(`Left unmarked — not clear enough:\n${left.join("\n")}`));
 
   if (result.comingSoon.length) {
     const existing = await prisma.comingSoonItem.findMany({ where: { auditId: audit.id } });
@@ -192,35 +201,26 @@ async function moveTo(audit: AuditRef, target: AuditStage, actor: Actor, replies
   }
 
   if (target === "READY_FOR_BREE") {
-    const checks = await prisma.checkResult.findMany({ where: { auditId: audit.id } });
-    if (!allChecksComplete(checks)) {
-      const open = checks
-        .filter((c) => !(c.status === "PASS" && c.desktopPass && c.mobilePass))
-        .map((c) => c.checkNumber)
-        .sort((a, b) => a - b)
-        .map((n) => getCheck(n).code);
-      return replies.push(err(`Can't move to Ready for Bree: checks ${open.join(", ")} aren't complete on desktop + mobile.`));
+    const sum = summarize(await prisma.bulletMark.findMany({ where: { auditId: audit.id } }));
+    if (!sum.stage2Done) {
+      return replies.push(
+        err(
+          sum.stage1Done
+            ? `Can't move to Ready for Bree: ${sum.openFailures} failed line(s) still need a fix + retest.`
+            : `Can't move to Ready for Bree: stage 1 isn't done (${sum.marked}/${sum.total} lines marked).`,
+        ),
+      );
     }
     await prisma.audit.update({ where: { id: audit.id }, data: { changesRequested: false } });
     await syncStage(audit.id, actor);
     return replies.push(ok(`${audit.siteName} → Ready for Bree.`));
   }
 
-  await prisma.$transaction([
-    prisma.audit.update({ where: { id: audit.id }, data: { stage: target } }),
-    prisma.auditEvent.create({
-      data: {
-        auditId: audit.id,
-        type: "STAGE_CHANGED",
-        actorName: actorName(actor),
-        actorRole: actor.role,
-        fromStage: audit.stage,
-        toStage: target,
-        comment: "Moved from chat.",
-      },
-    }),
-  ]);
-  replies.push(ok(`${audit.siteName}: ${STAGE_LABEL[audit.stage]} → ${STAGE_LABEL[target]}.`));
+  replies.push(
+    info(
+      `${audit.siteName} is in ${STAGE_LABEL[audit.stage]}. Stages follow the guide lines: stage 1 ends when every line is marked ✓ or ✗, stage 2 when every failed line is fixed and retested. Mark lines (e.g. “04.2 fail: …”) instead of moving the card.`,
+    ),
+  );
 }
 
 async function runCommand(
@@ -244,6 +244,13 @@ async function runCommand(
     return res.id;
   }
 
+  if (cmd.kind === "card-only") {
+    const c = getCheck(cmd.cards[0] ?? 1);
+    return void replies.push(
+      err(`Name the guide line, not the whole card: e.g. “${c.code}.1 pass” or “${c.code}.2 fail: …”. One word never marks a whole card.`),
+    );
+  }
+
   const found = await resolveAudit(cmd.rest + " " + line, {}, ctxId);
   if ("error" in found) return void replies.push(err(found.error));
   const audit = found.audit;
@@ -252,26 +259,18 @@ async function runCommand(
   if (cmd.kind === "approve") return void (await moveTo(audit, "APPROVED", actor, replies, cmd.comment));
   if (cmd.kind === "move") return void (await moveTo(audit, cmd.target, actor, replies));
 
-  if (actor.role !== "PM") return void replies.push(err("Switch to Technical PM to edit checks."));
+  if (actor.role !== "PM") return void replies.push(err("Switch to Technical PM to mark guide lines."));
   if (audit.stage === "APPROVED") return void replies.push(err(`${audit.siteName} is approved and read-only.`));
-  const current = await prisma.checkResult.findMany({ where: { auditId: audit.id, checkNumber: { in: cmd.checks } } });
+  const marks = await prisma.bulletMark.findMany({ where: { auditId: audit.id } });
   const lines: string[] = [];
-  for (const c of current.sort((a, b) => a.checkNumber - b.checkNumber)) {
-    let { desktopPass, mobilePass } = c;
-    let status: CheckStatus = cmd.status;
-    if (cmd.status === "PASS") {
-      if (cmd.device === "desktop") desktopPass = true;
-      else if (cmd.device === "mobile") mobilePass = true;
-      else desktopPass = mobilePass = true;
-      if (!(desktopPass && mobilePass)) status = c.status === "PASS" || c.status === "FAIL" ? "RETEST" : c.status;
-    } else if (cmd.status === "FAIL") {
-      if (cmd.device === "desktop") desktopPass = false;
-      else if (cmd.device === "mobile") mobilePass = false;
-      else desktopPass = mobilePass = false;
-    }
-    lines.push(await writeCheck(audit.id, c.checkNumber, { desktopPass, mobilePass, status, notes: cmd.note }, replies));
+  for (const ref of cmd.lines) {
+    const res =
+      cmd.kind === "mark"
+        ? await writeLine(audit.id, ref, "first", cmd.mark, { finding: cmd.mark === "CROSS" ? cmd.note : undefined }, marks)
+        : await writeLine(audit.id, ref, "retest", cmd.mark, { retestResult: cmd.note }, marks);
+    lines.push("ok" in res ? res.ok : `✗ ${res.error}`);
   }
-  replies.push(ok(`${audit.siteName}\n${lines.join("\n")}`));
+  replies.push((lines.some((l) => !l.startsWith("✗")) ? ok : err)(`${audit.siteName}\n${lines.join("\n")}`));
   return audit.id;
 }
 
@@ -306,7 +305,7 @@ async function handle(text: string, ctx: { auditId?: string }, actor: Actor): Pr
       return {
         replies: [
           err(
-            `I can't read pasted audits yet: ${MODEL_KEY_ENV} is not set on the server, and I won't guess results from keywords. Nothing was changed.\n\nAdd ${MODEL_KEY_ENV} in Vercel → Project → Settings → Environment Variables and redeploy. Until then, tick Desktop / Mobile on the card, or use a command such as “mark 04 fail mobile: dosing in FAQ” / “marcar 04 falla móvil: dosis en FAQ”.`,
+            `I can't read pasted audits yet: ${MODEL_KEY_ENV} is not set on the server, and I won't guess results from keywords. Nothing was changed.\n\nAdd ${MODEL_KEY_ENV} in Vercel → Project → Settings → Environment Variables and redeploy. Until then, use ✓ / ✗ on each guide line, or a command such as “04.2 fail: dosing in FAQ” / “marcar 04.2 falla: dosis en FAQ”.`,
           ),
         ],
       };

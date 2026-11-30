@@ -6,21 +6,22 @@
 // an invented quote, a low-confidence guess) to prove the server-side guard drops them.
 import { createServer } from "node:http";
 import { chromium } from "playwright";
-import { mkdirSync } from "node:fs";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:3000";
-const OUT = process.env.SHOT_DIR ?? "e2e/output";
-mkdirSync(OUT, { recursive: true });
 
 const PASTE = [
-  "Sitio: Lumina Wellness",
+  "Sitio: Northside Men's Health",
   "Instrucciones: para cada check reportá PASS o FAIL. No pases un check si queda información de dosis.",
   "",
   "01 Botones + CTAs: todavía revisando el menú, sin veredicto.",
-  "04 Sin dosis: pass? no lo revisé.",
   "05 Duraciones + checkout — FALLA en móvil: /checkout, el selector de 3 meses vuelve a 1 mes en el carrito.",
+  "07 HRT: PASS en /hrt, el intake aparece antes del checkout.",
+  "07 HRT: FALLA en /hrt/testosterone, el intake aparece antes del checkout pero se puede saltear.",
+  "08 Laboratorios: PASS",
   "12 Próximamente: Sermorelin — /wellness",
 ].join("\n");
+
+const line = (r) => ({ page: "", element: "", finding: "", confidence: "high", ...r });
 
 let calls = 0;
 const mock = createServer((req, res) => {
@@ -30,20 +31,27 @@ const mock = createServer((req, res) => {
     calls++;
     const auth = req.headers.authorization;
     const content = JSON.stringify({
-      site: "Lumina Wellness",
+      site: "Northside Men's Health",
       url: null,
       results: [
-        { check: 5, desktop: "not_stated", mobile: "fail", page: "/checkout", element: "selector de 3 meses",
-          finding: "Vuelve a 1 mes en el carrito.", confidence: "high",
-          evidence: "05 Duraciones + checkout — FALLA en móvil: /checkout, el selector de 3 meses vuelve a 1 mes en el carrito." },
-        { check: 4, desktop: "pass", mobile: "pass", page: "all", element: "", finding: "", confidence: "high",
-          evidence: "No pases un check si queda información de dosis." },
-        { check: 2, desktop: "fail", mobile: "fail", page: "/", element: "hero", finding: "", confidence: "high",
-          evidence: "02 Continuidad: FALLA en /" },
-        { check: 1, desktop: "pass", mobile: "pass", page: "/", element: "menú", finding: "", confidence: "low",
-          evidence: "01 Botones + CTAs: todavía revisando el menú" },
+        line({ check: 5, line: 3, verdict: "fail", page: "/checkout", element: "selector de 3 meses",
+          finding: "Vuelve a 1 mes en el carrito.",
+          evidence: "05 Duraciones + checkout — FALLA en móvil: /checkout, el selector de 3 meses vuelve a 1 mes en el carrito." }),
+        // Instruction text quoted as a result.
+        line({ check: 4, line: 3, verdict: "pass", page: "all", evidence: "No pases un check si queda información de dosis." }),
+        // Invented quote.
+        line({ check: 2, line: 1, verdict: "pass", page: "/", element: "hero", evidence: "02 Continuidad: PASS en /" }),
+        // Guess.
+        line({ check: 1, line: 3, verdict: "pass", page: "/", element: "menú", confidence: "low",
+          evidence: "01 Botones + CTAs: todavía revisando el menú" }),
+        // Conflict on one line.
+        line({ check: 7, line: 2, verdict: "pass", page: "/hrt", evidence: "07 HRT: PASS en /hrt, el intake aparece antes del checkout." }),
+        line({ check: 7, line: 2, verdict: "fail", page: "/hrt/testosterone",
+          evidence: "07 HRT: FALLA en /hrt/testosterone, el intake aparece antes del checkout pero se puede saltear." }),
+        // One bare word spread over a whole card.
+        ...[1, 2, 3].map((n) => line({ check: 8, line: n, verdict: "pass", page: "/labs", evidence: "08 Laboratorios: PASS" })),
       ],
-      unclear: [{ check: 4, quote: "04 Sin dosis: pass? no lo revisé.", why: "Question, not a verdict." }],
+      unclear: [{ check: 1, line: null, quote: "todavía revisando el menú", why: "Still testing, no verdict." }],
       comingSoon: [{ product: "Sermorelin", page: "/wellness", reason: "", evidence: "Sermorelin — /wellness" }],
     });
     res.writeHead(auth === "Bearer test" ? 200 : 401, { "content-type": "application/json" });
@@ -63,40 +71,35 @@ async function until(fn, msg, timeout = 15000) {
 }
 
 const browser = await chromium.launch();
-const page = await (await browser.newContext({ viewport: { width: 1480, height: 1000 }, deviceScaleFactor: 2 })).newPage();
+const page = await (await browser.newContext({ viewport: { width: 1480, height: 1000 } })).newPage();
 try {
   await page.goto(BASE);
   await page.getByTestId("role-pm").click();
   await page.getByTestId("name-input").fill("Alex Rivera");
-  await page.getByTestId("audit-card").filter({ hasText: "Lumina Wellness" }).click();
+  await page.getByTestId("audit-card").filter({ hasText: "Northside" }).click();
   await page.getByTestId("audit-detail").waitFor();
-  const read = async (code) => [
-    await page.getByTestId(`check-${code}-desktop`).isChecked(),
-    await page.getByTestId(`check-${code}-mobile`).isChecked(),
-    await page.getByTestId(`check-${code}-status`).inputValue(),
-  ];
-  const before = { "01": await read("01"), "02": await read("02"), "04": await read("04"), "05": await read("05") };
-  if (JSON.stringify(before["05"]) !== JSON.stringify([true, true, "PASS"])) throw new Error("Seed: 05 should start as Pass");
+  const REFS = ["01.3", "02.1", "04.3", "05.3", "07.2", "08.1", "08.2", "08.3"];
+  const read = async () => Object.fromEntries(await Promise.all(REFS.map(async (r) => [r, await page.getByTestId(`line-${r}`).getAttribute("data-state")])));
+  const before = await read();
+  if (before["05.3"] !== "open" || before["02.1"] !== "failed") throw new Error(`Unexpected seed: ${JSON.stringify(before)}`);
 
   if (!(await page.getByTestId("chat-panel").count())) await page.getByTestId("chat-open").click();
   await page.getByTestId("chat-input").fill(PASTE);
   await page.getByTestId("chat-send").click();
-  await page.getByTestId("chat-list").getByText("changed 1 check(s) from the paste").waitFor();
-  await until(async () => JSON.stringify(await read("05")) === JSON.stringify([true, false, "FAIL"]), "05 mobile fail");
-  for (const code of ["01", "02", "04"]) {
-    if (JSON.stringify(await read(code)) !== JSON.stringify(before[code])) throw new Error(`${code} must not change`);
-  }
   const list = page.getByTestId("chat-list");
+  await list.getByText("changed 1 guide line(s) from the paste").waitFor({ timeout: 15000 });
+  await until(async () => (await read())["05.3"] === "failed", "05.3 failed");
+  const after = await read();
+  for (const r of REFS.filter((r) => r !== "05.3")) if (after[r] !== before[r]) throw new Error(`${r} must not change`);
   await list.getByText("That's the audit instructions, not a result.").or(list.getByText("Reads as an instruction")).first().waitFor();
   await list.getByText("The quoted result isn't in the paste.").waitFor();
+  await list.getByText("conflicting results for this line").waitFor();
+  await list.getByText("One card-level verdict doesn't say which line").first().waitFor();
   await list.getByText("NOT verified").waitFor();
   if (calls !== 1) throw new Error(`expected 1 model call, got ${calls}`);
-  await page.evaluate(() => window.scrollTo(0, 0));
-  await page.screenshot({ path: `${OUT}/chat-model.png` });
-  log("paste read by the model: only 05 Mobile changed; instruction, invented quote and guess were reported, not applied");
+  log("paste read by the model: only 05.3 changed; instruction, invented quote, guess, conflict and card-wide PASS were reported, not applied");
   console.log("\nCHAT MODEL E2E PASSED");
 } catch (e) {
-  await page.screenshot({ path: `${OUT}/chat-model-failure.png`, fullPage: true }).catch(() => {});
   console.error("\nCHAT MODEL E2E FAILED:", e.message);
   process.exitCode = 1;
 } finally {

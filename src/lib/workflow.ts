@@ -1,10 +1,10 @@
-import type { AuditStage, CheckStatus } from "@prisma/client";
-import { CHECK_COUNT } from "./checks";
+import type { AuditStage, Mark } from "@prisma/client";
+import { BULLET_COUNT, CHECKS } from "./checks";
 
 export const STAGES: { id: AuditStage; label: string; hint: string }[] = [
-  { id: "IN_AUDIT", label: "In audit", hint: "Technical PM is testing desktop + mobile" },
-  { id: "FIX_RETEST", label: "Fix & retest", hint: "Failed checks being fixed and retested" },
-  { id: "READY_FOR_BREE", label: "Ready for Bree", hint: "All 12 checks complete, awaiting sign-off" },
+  { id: "IN_AUDIT", label: "In audit", hint: "Stage 1 · first pass on every guide line" },
+  { id: "FIX_RETEST", label: "Fix & retest", hint: "Stage 2 · fixing and retesting failed lines" },
+  { id: "READY_FOR_BREE", label: "Ready for Bree", hint: "Stage 3 · every line resolved, awaiting sign-off" },
   { id: "APPROVED", label: "Approved", hint: "Signed off by Bree" },
 ];
 
@@ -12,73 +12,104 @@ export const STAGE_LABEL: Record<AuditStage, string> = Object.fromEntries(
   STAGES.map((s) => [s.id, s.label]),
 ) as Record<AuditStage, string>;
 
-export const STATUS_LABEL: Record<CheckStatus, string> = {
-  PENDING: "Pending",
-  FAIL: "Fail",
-  RETEST: "Retest",
-  PASS: "Pass",
-};
-
-type CheckLike = { status: CheckStatus; desktopPass: boolean; mobilePass: boolean };
-type CoverageLike = { desktopTested: boolean; mobileTested: boolean };
+export type MarkLike = { checkNumber: number; bullet: number; firstPass: Mark | null; retest: Mark | null };
 type ComingSoonLike = { reason: string; verified: boolean };
 
-/** A check is complete only when it passed on both desktop and mobile. */
-export function isCheckComplete(c: CheckLike): boolean {
-  return c.status === "PASS" && c.desktopPass && c.mobilePass;
+/**
+ * open      not marked yet
+ * passed    ✓ in stage 1
+ * failed    ✗ in stage 1 (or retest still failing), waiting for a fix
+ * fixed     ✗ in stage 1, ✓ after the stage-2 retest
+ * reopened  ✓ in stage 1, sent back (✗) in stage 2
+ */
+export type LineState = "open" | "passed" | "failed" | "fixed" | "reopened";
+
+export function lineState(m?: Pick<MarkLike, "firstPass" | "retest"> | null): LineState {
+  if (!m?.firstPass) return "open";
+  if (m.retest === "CROSS") return m.firstPass === "CHECK" ? "reopened" : "failed";
+  if (m.retest === "CHECK") return "fixed";
+  return m.firstPass === "CHECK" ? "passed" : "failed";
 }
 
-export function completedCount(checks: CheckLike[]): number {
-  return checks.filter(isCheckComplete).length;
+export const isResolved = (s: LineState) => s === "passed" || s === "fixed";
+export const needsFix = (s: LineState) => s === "failed" || s === "reopened";
+
+export const LINE_LABEL: Record<LineState, string> = {
+  open: "Not checked",
+  passed: "Done",
+  failed: "Failed",
+  fixed: "Fixed",
+  reopened: "Reopened",
+};
+
+export type CardState = "not_started" | "in_progress" | "pending_fix" | "fixed" | "done";
+
+export const CARD_LABEL: Record<CardState, string> = {
+  not_started: "Not started",
+  in_progress: "In progress",
+  pending_fix: "Pending fix",
+  fixed: "Fixed + retested",
+  done: "Done",
+};
+
+export function markFor<T extends MarkLike>(marks: T[], checkNumber: number, bullet: number): T | undefined {
+  return marks.find((m) => m.checkNumber === checkNumber && m.bullet === bullet);
 }
 
-export function allChecksComplete(checks: CheckLike[]): boolean {
-  return checks.length === CHECK_COUNT && checks.every(isCheckComplete);
+export function cardLines<T extends MarkLike>(marks: T[], checkNumber: number) {
+  const def = CHECKS.find((c) => c.number === checkNumber)!;
+  return def.rules.map((text, bullet) => {
+    const mark = markFor(marks, checkNumber, bullet);
+    return { bullet, text, mark, state: lineState(mark) };
+  });
 }
 
-export function coverageComplete(items: CoverageLike[]): boolean {
-  return items.length > 0 && items.every((i) => i.desktopTested && i.mobileTested);
+export function cardState(marks: MarkLike[], checkNumber: number): CardState {
+  const states = cardLines(marks, checkNumber).map((l) => l.state);
+  if (states.every((s) => s === "open")) return "not_started";
+  if (states.some((s) => s === "open")) return "in_progress";
+  if (states.some(needsFix)) return "pending_fix";
+  if (states.some((s) => s === "fixed")) return "fixed";
+  return "done";
+}
+
+export function summarize(marks: MarkLike[]) {
+  const states = CHECKS.flatMap((c) => cardLines(marks, c.number).map((l) => l.state));
+  const marked = states.filter((s) => s !== "open").length;
+  const firstPassFailed = marks.filter((m) => m.firstPass === "CROSS").length;
+  const open = states.filter(needsFix).length;
+  const fixed = states.filter((s) => s === "fixed").length;
+  const cardsMarked = CHECKS.filter((c) => {
+    const s = cardState(marks, c.number);
+    return s !== "not_started" && s !== "in_progress";
+  }).length;
+  const stage1Done = marked === BULLET_COUNT;
+  return {
+    total: BULLET_COUNT,
+    marked,
+    firstPassFailed,
+    openFailures: open,
+    fixed,
+    cardsMarked,
+    stage1Done,
+    stage2Done: stage1Done && open === 0,
+  };
 }
 
 export function comingSoonVerified(items: ComingSoonLike[]): boolean {
   return items.every((i) => i.verified && i.reason.trim().length > 0);
 }
 
-/**
- * Returns a reason why a check cannot be marked Pass, or null if it can.
- * Check 01 requires 100% documented coverage; check 12 requires every
- * "coming soon" item to have a verified reason.
- */
-export function passBlocker(
-  checkNumber: number,
-  check: { desktopPass: boolean; mobilePass: boolean },
-  coverage: CoverageLike[],
-  comingSoon: ComingSoonLike[],
-): string | null {
-  if (!check.desktopPass || !check.mobilePass) {
-    return "Mark complete only after both device reviews pass (Desktop + Mobile).";
-  }
-  if (checkNumber === 1 && !coverageComplete(coverage)) {
-    return "100% of buttons must be clicked: log every tested page/button and confirm it on desktop and mobile first.";
-  }
-  if (checkNumber === 12 && !comingSoonVerified(comingSoon)) {
-    return "Every \u201ccoming soon\u201d item needs a verified reason before this check can pass.";
-  }
-  return null;
-}
-
-/** Stage the board should show, derived from the current checks. */
+/** Stage derived from the guide lines: 1 first pass → 2 fix + retest → 3 Bree. */
 export function deriveStage(audit: {
   stage: AuditStage;
   changesRequested: boolean;
-  checks: CheckLike[];
+  marks: MarkLike[];
+  comingSoon: ComingSoonLike[];
 }): AuditStage {
   if (audit.stage === "APPROVED") return "APPROVED";
-  const complete = allChecksComplete(audit.checks);
-  if (complete && !audit.changesRequested) return "READY_FOR_BREE";
-  if (audit.stage === "READY_FOR_BREE") return "FIX_RETEST";
-  if (audit.changesRequested) return "FIX_RETEST";
-  const hasFailures = audit.checks.some((c) => c.status === "FAIL" || c.status === "RETEST");
-  if (audit.stage === "IN_AUDIT" && hasFailures) return "FIX_RETEST";
-  return audit.stage;
+  const s = summarize(audit.marks);
+  if (s.stage2Done && comingSoonVerified(audit.comingSoon) && !audit.changesRequested) return "READY_FOR_BREE";
+  if (audit.changesRequested || s.stage1Done) return "FIX_RETEST";
+  return "IN_AUDIT";
 }

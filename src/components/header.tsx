@@ -45,9 +45,6 @@ export function Header({ inbox }: { inbox: Inbox }) {
           <Link href="/history" className={`tab ${pathname.startsWith("/history") ? "active" : ""}`}>
             History
           </Link>
-          <Link href="/guide" className={`tab ${pathname.startsWith("/guide") ? "active" : ""}`}>
-            Guide
-          </Link>
         </nav>
       </div>
 

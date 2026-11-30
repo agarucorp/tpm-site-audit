@@ -187,3 +187,10 @@ export function getCheck(number: number): CheckDefinition {
   if (!c) throw new Error(`Unknown check ${number}`);
   return c;
 }
+
+export const BULLET_COUNT = CHECKS.reduce((n, c) => n + c.rules.length, 0);
+
+/** "04.2" = second bullet of card 04 (bullet is 0-based). */
+export function bulletRef(checkNumber: number, bullet: number): string {
+  return `${String(checkNumber).padStart(2, "0")}.${bullet + 1}`;
+}

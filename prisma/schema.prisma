@@ -50,13 +50,41 @@ model Audit {
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
 
+  marks      BulletMark[]
+  comingSoon ComingSoonItem[]
+  // Legacy per-check rows from before the bullet tracker; kept so old data isn't lost.
   checks     CheckResult[]
   coverage   CoverageItem[]
-  comingSoon ComingSoonItem[]
   events     AuditEvent[]
 
   @@index([stage])
   @@index([siteName])
+}
+
+enum Mark {
+  CHECK
+  CROSS
+}
+
+/// One guide bullet (CHECKS[checkNumber].rules[bullet]) in one audit. Rows are created on first mark.
+model BulletMark {
+  id              String   @id @default(cuid())
+  auditId         String
+  checkNumber     Int
+  bullet          Int
+  /// Stage 1, first pass.
+  firstPass       Mark?
+  /// Stage 2, fix + retest. CHECK = fixed and retested; CROSS = still failing or reopened by Bree.
+  retest          Mark?
+  finding         String   @default("")
+  owner           String   @default("")
+  screenshotLinks String[] @default([])
+  retestResult    String   @default("")
+  updatedAt       DateTime @updatedAt
+
+  audit Audit @relation(fields: [auditId], references: [id], onDelete: Cascade)
+
+  @@unique([auditId, checkNumber, bullet])
 }
 
 model CheckResult {

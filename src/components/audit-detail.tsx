@@ -4,21 +4,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { FullAudit } from "@/lib/queries";
-import { CHECK_COUNT, PROCESS_STEPS, getCheck } from "@/lib/checks";
-import {
-  allChecksComplete,
-  comingSoonVerified,
-  completedCount,
-  coverageComplete,
-  STAGE_LABEL,
-  STATUS_LABEL,
-} from "@/lib/workflow";
+import { GUIDE, PROCESS_STEPS } from "@/lib/checks";
+import { comingSoonVerified, deriveStage, STAGE_LABEL, summarize } from "@/lib/workflow";
 import { deleteAudit, updateAuditDetails } from "@/lib/actions";
 import { formatDate, formatDateTime, hostOf, hrefOf, toDateInput } from "@/lib/format";
 import { useRole } from "./role-provider";
 import { useAction } from "./use-action";
-import { CheckRow } from "./check-row";
-import { CoverageSection } from "./coverage-section";
+import { GuideTracker } from "./guide-tracker";
 import { ComingSoonSection } from "./coming-soon-section";
 import { SignoffPanel } from "./signoff-panel";
 import { Activity } from "./activity";
@@ -31,21 +23,33 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
   const editable = isPm && !approved;
   const [editing, setEditing] = useState(false);
 
-  const done = completedCount(audit.checks);
-  const allComplete = allChecksComplete(audit.checks);
-  const coverageOk = coverageComplete(audit.coverage);
+  const sum = summarize(audit.marks);
   const comingSoonOk = comingSoonVerified(audit.comingSoon);
-  const failures = audit.checks.filter((c) => c.status === "FAIL" || c.status === "RETEST" || c.retestResult || c.owner);
+  const stage = deriveStage(audit);
   const lastChangeRequest = audit.events.find((e) => e.type === "CHANGES_REQUESTED") ?? null;
 
-  const stepState = [
-    coverageOk ? "done" : audit.coverage.length ? "active" : "todo",
-    allComplete ? "done" : done > 0 || audit.stage === "FIX_RETEST" ? "active" : "todo",
-    approved ? "done" : audit.stage === "READY_FOR_BREE" ? "active" : "todo",
+  const steps = [
+    {
+      ...PROCESS_STEPS[0],
+      state: sum.stage1Done ? "done" : "active",
+      status: `${sum.marked}/${sum.total} lines marked · ${sum.cardsMarked}/12 cards`,
+    },
+    {
+      ...PROCESS_STEPS[1],
+      state: !sum.stage1Done ? "todo" : sum.stage2Done && !audit.changesRequested ? "done" : "active",
+      status: sum.stage1Done
+        ? `${sum.firstPassFailed} failed in stage 1 · ${sum.fixed} fixed · ${sum.openFailures} open`
+        : "Opens when every line is marked",
+    },
+    {
+      ...PROCESS_STEPS[2],
+      state: approved ? "done" : stage === "READY_FOR_BREE" ? "active" : "todo",
+      status: approved ? "Approved" : stage === "READY_FOR_BREE" ? "Waiting for Bree" : comingSoonOk ? "After stage 2" : "Needs verified coming-soon reasons",
+    },
   ];
 
   return (
-    <div className="detail" data-testid="audit-detail" data-stage={audit.stage}>
+    <div className="detail" data-testid="audit-detail" data-stage={stage}>
       <div className="crumbs muted">
         <Link href={approved ? "/history" : "/"}>{approved ? "History" : "Board"}</Link>
         <span>/</span>
@@ -55,8 +59,8 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
       <div className="detail-head">
         <div className="detail-title">
           <h1>{audit.siteName}</h1>
-          <span className={`stage-pill stage-${audit.stage.toLowerCase()}`} data-testid="stage-pill">
-            {STAGE_LABEL[audit.stage]}
+          <span className={`stage-pill stage-${stage.toLowerCase()}`} data-testid="stage-pill">
+            {STAGE_LABEL[stage]}
           </span>
         </div>
         <div className="btn-row">
@@ -84,9 +88,9 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
             <span>{formatDate(audit.auditDate)}</span>
           </div>
           <div>
-            <span className="muted">Checks complete</span>
+            <span className="muted">Guide lines</span>
             <span className="mono" data-testid="complete-count">
-              {done}/{CHECK_COUNT}
+              {sum.marked}/{sum.total}
             </span>
           </div>
           {audit.submittedAt && (
@@ -98,13 +102,14 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
         </div>
       )}
 
-      <ol className="stepper">
-        {PROCESS_STEPS.map((s, i) => (
-          <li key={s.code} className={`step ${stepState[i]}`}>
+      <ol className="stepper" data-testid="stages">
+        {steps.map((s) => (
+          <li key={s.code} className={`step ${s.state}`} data-testid={`stage-${s.code}`} data-state={s.state}>
             <span className="step-code mono">{s.code}</span>
             <div>
               <div className="step-title">{s.title}</div>
-              <div className="muted small">{s.detail}</div>
+              <div className="step-detail small">{s.detail}</div>
+              <div className="step-status small mono">{s.status}</div>
             </div>
           </li>
         ))}
@@ -112,74 +117,33 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
 
       <div className="detail-grid">
         <div className="detail-main">
-          <section>
-            <h2>
-              <span className="mono muted">01</span> Document coverage
-            </h2>
-            <CoverageSection auditId={audit.id} items={audit.coverage} editable={editable} />
-          </section>
-
-          <section>
-            <h2>
-              <span className="mono muted">02</span> Fix + retest
-            </h2>
-            <div className="panel">
-              {failures.length === 0 ? (
-                <div className="muted small">No failed checks recorded.</div>
-              ) : (
-                <table className="table" data-testid="fix-log">
-                  <thead>
-                    <tr>
-                      <th>Check</th>
-                      <th>Status</th>
-                      <th>Owner</th>
-                      <th>Screenshots</th>
-                      <th>Retest result</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {failures.map((c) => (
-                      <tr key={c.id}>
-                        <td>
-                          <span className="mono muted">{getCheck(c.checkNumber).code}</span>{" "}
-                          {getCheck(c.checkNumber).shortTitle}
-                        </td>
-                        <td>
-                          <span className={`status-tag s-${c.status.toLowerCase()}`}>{STATUS_LABEL[c.status]}</span>
-                        </td>
-                        <td>{c.owner || <span className="muted">Unassigned</span>}</td>
-                        <td className="mono">{c.screenshotLinks.length}</td>
-                        <td className="muted">{c.retestResult || "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-
-            <div className="checks-head">
-              <span>Required audit checks</span>
-              <span className="muted small">Mark complete only after both device reviews pass.</span>
-            </div>
-            <div className="checks">
-              {audit.checks.map((c) => (
-                <CheckRow key={c.id} auditId={audit.id} check={c} editable={editable} />
-              ))}
-            </div>
-          </section>
+          <div className="checks-head">
+            <span>{GUIDE.title}: required audit checks</span>
+            <span className="small">✓ done · ✗ failed. {GUIDE.checksRule}</span>
+          </div>
+          <GuideTracker
+            auditId={audit.id}
+            marks={audit.marks}
+            editable={editable}
+            stage1Done={sum.stage1Done}
+            comingSoon={<ComingSoonSection auditId={audit.id} items={audit.comingSoon} editable={editable} />}
+          />
         </div>
 
         <aside className="detail-side">
           <section>
             <h2>
-              <span className="mono muted">03</span> Bree sign-off
+              <span className="mono">03</span> Bree sign-off
             </h2>
             <SignoffPanel
               auditId={audit.id}
-              stage={audit.stage}
+              stage={stage}
               changesRequested={audit.changesRequested}
-              allComplete={allComplete}
-              coverageOk={coverageOk}
+              stage1Done={sum.stage1Done}
+              stage2Done={sum.stage2Done}
+              marked={sum.marked}
+              total={sum.total}
+              openFailures={sum.openFailures}
               comingSoonOk={comingSoonOk}
               approvedBy={audit.approvedBy}
               approvedAt={audit.approvedAt}
@@ -188,12 +152,8 @@ export function AuditDetail({ audit }: { audit: FullAudit }) {
             />
           </section>
           <section>
-            <h2>Coming soon</h2>
-            <ComingSoonSection auditId={audit.id} items={audit.comingSoon} editable={editable} />
-          </section>
-          <section>
             <h2>Activity</h2>
-            <div className="panel">
+            <div className="side-panel">
               <Activity events={audit.events} />
             </div>
           </section>
@@ -215,7 +175,7 @@ function DetailsForm({ audit, onDone, onDeleted }: { audit: FullAudit; onDone: (
 
   return (
     <form
-      className="panel form-grid details-form"
+      className="side-panel form-grid details-form"
       onSubmit={(e) => {
         e.preventDefault();
         run(() => updateAuditDetails(audit.id, form), onDone);

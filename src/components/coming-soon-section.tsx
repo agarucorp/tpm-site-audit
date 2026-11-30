@@ -70,11 +70,8 @@ export function ComingSoonSection({
   const [reason, setReason] = useState("");
 
   return (
-    <div className="panel" data-testid="coming-soon">
-      <p className="muted small panel-note">
-        Bring any remaining “coming soon” item and its reason to Bree. Remove items whose label was updated because the
-        product is available.
-      </p>
+    <div className="soon-box" data-testid="coming-soon">
+      <div className="field-label">Coming soon items</div>
       {items.length === 0 ? (
         <div className="muted small">No “coming soon” items on this site.</div>
       ) : (

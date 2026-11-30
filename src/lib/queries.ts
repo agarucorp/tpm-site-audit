@@ -2,8 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "./db";
 
 export const auditInclude = {
-  checks: { orderBy: { checkNumber: "asc" } },
-  coverage: { orderBy: { createdAt: "asc" } },
+  marks: { orderBy: [{ checkNumber: "asc" }, { bullet: "asc" }] },
   comingSoon: { orderBy: { createdAt: "asc" } },
   events: { orderBy: { createdAt: "desc" } },
 } satisfies Prisma.AuditInclude;
@@ -12,7 +11,7 @@ export type FullAudit = Prisma.AuditGetPayload<{ include: typeof auditInclude }>
 
 export async function getBoardAudits() {
   return prisma.audit.findMany({
-    include: { checks: true, comingSoon: { orderBy: { createdAt: "asc" } } },
+    include: { marks: true, comingSoon: { orderBy: { createdAt: "asc" } } },
     orderBy: [{ updatedAt: "desc" }],
   });
 }
@@ -65,7 +64,7 @@ export async function getHistory(filters: { q?: string; client?: string; from?: 
   const [audits, clients] = await Promise.all([
     prisma.audit.findMany({
       where,
-      include: { checks: true, comingSoon: true, events: { orderBy: { createdAt: "desc" } } },
+      include: { marks: true, comingSoon: true, events: { orderBy: { createdAt: "desc" } } },
       orderBy: { approvedAt: "desc" },
     }),
     prisma.audit.findMany({

@@ -1,9 +1,9 @@
 "use server";
 
-import type { AuditStage, CheckStatus, Prisma } from "@prisma/client";
+import type { AuditStage, Mark } from "@prisma/client";
 import { prisma } from "./db";
-import { CHECKS } from "./checks";
-import { passBlocker } from "./workflow";
+import { bulletRef, CHECKS } from "./checks";
+import { lineState, summarize } from "./workflow";
 import { actorName, assertEditable, refresh, syncStage, type Actor } from "./stage";
 
 export type { Actor };
@@ -25,7 +25,6 @@ export async function createAudit(
       siteName,
       url,
       auditDate: input.auditDate ? new Date(input.auditDate) : new Date(),
-      checks: { create: CHECKS.map((c) => ({ checkNumber: c.number })) },
       events: {
         create: { type: "CREATED", actorName: actorName(actor), actorRole: actor.role, toStage: "IN_AUDIT" },
       },
@@ -62,107 +61,77 @@ export async function deleteAudit(auditId: string): Promise<ActionResult> {
   return ok;
 }
 
-export type CheckPatch = Partial<{
-  desktopPass: boolean;
-  mobilePass: boolean;
-  status: CheckStatus;
-  notes: string;
-  owner: string;
-  screenshotLinks: string[];
-  retestResult: string;
-}>;
+export type LinePhase = "first" | "retest";
 
-export async function updateCheck(
+function lineDef(checkNumber: number, bullet: number) {
+  const def = CHECKS.find((c) => c.number === checkNumber);
+  return def && Number.isInteger(bullet) && bullet >= 0 && bullet < def.rules.length ? def : null;
+}
+
+/**
+ * Sets the ✓ / ✗ on one guide line. Stage 1 ("first") marks are kept as history once the
+ * line is retested; stage 2 ("retest") marks only apply to lines that failed or were reopened.
+ */
+export async function markLine(
   auditId: string,
   checkNumber: number,
-  patch: CheckPatch,
+  bullet: number,
+  phase: LinePhase,
+  mark: Mark | null,
   actor: Actor,
 ): Promise<ActionResult> {
-  if (actor.role !== "PM") return fail("Only the Technical PM can edit checks.");
+  if (actor.role !== "PM") return fail("Only the Technical PM can mark guide lines.");
+  if (!lineDef(checkNumber, bullet)) return fail("Unknown guide line.");
   const err = await assertEditable(auditId);
   if (err) return fail(err);
+  const key = { auditId_checkNumber_bullet: { auditId, checkNumber, bullet } };
+  const current = await prisma.bulletMark.findUnique({ where: key });
+  const ref = bulletRef(checkNumber, bullet);
 
-  const [check, coverage, comingSoon] = await Promise.all([
-    prisma.checkResult.findUniqueOrThrow({ where: { auditId_checkNumber: { auditId, checkNumber } } }),
-    prisma.coverageItem.findMany({ where: { auditId } }),
-    prisma.comingSoonItem.findMany({ where: { auditId } }),
-  ]);
-
-  const next = { ...check, ...patch };
-  if (patch.screenshotLinks) {
-    next.screenshotLinks = patch.screenshotLinks.map((l) => l.trim()).filter(Boolean);
+  if (phase === "first") {
+    if (current?.retest) return fail(`${ref} was already retested in stage 2; its first-pass mark is kept as history.`);
+    await prisma.bulletMark.upsert({
+      where: key,
+      create: { auditId, checkNumber, bullet, firstPass: mark },
+      update: { firstPass: mark },
+    });
+  } else {
+    const marks = await prisma.bulletMark.findMany({ where: { auditId } });
+    if (!summarize(marks).stage1Done) return fail("Finish stage 1 first: mark every guide line ✓ or ✗.");
+    const state = lineState(current);
+    if (state === "open" || state === "passed") return fail(`${ref} didn't fail, so there is nothing to retest.`);
+    if (mark === "CHECK" && !current?.retestResult.trim()) return fail(`Add the retest result for ${ref} before marking it fixed.`);
+    await prisma.bulletMark.update({ where: key, data: { retest: mark } });
   }
-  // Ticking a device box drives the status: both done -> Pass, any box unticked -> off Pass.
-  let notice: string | undefined;
-  const devicesTouched = patch.desktopPass !== undefined || patch.mobilePass !== undefined;
-  if (devicesTouched && patch.status === undefined) {
-    if (next.desktopPass && next.mobilePass) {
-      const blocker = passBlocker(checkNumber, next, coverage, comingSoon);
-      if (blocker) {
-        if (next.status === "PASS") next.status = "RETEST";
-        notice = `Both devices are done, but the check can't pass yet. ${blocker}`;
-      } else next.status = "PASS";
-    } else if (next.status === "PASS") next.status = "RETEST";
-  }
-
-  if (next.status === "PASS") {
-    const blocker = passBlocker(checkNumber, next, coverage, comingSoon);
-    if (blocker) return fail(blocker);
-  }
-
-  const data: Prisma.CheckResultUpdateInput = {
-    desktopPass: next.desktopPass,
-    mobilePass: next.mobilePass,
-    status: next.status,
-    notes: next.notes,
-    owner: next.owner,
-    screenshotLinks: next.screenshotLinks,
-    retestResult: next.retestResult,
-  };
-  await prisma.checkResult.update({ where: { id: check.id }, data });
   await syncStage(auditId, actor);
   refresh();
-  return notice ? { ok: true, notice } : ok;
+  return ok;
 }
 
-export async function addCoverage(
+export type LineEvidence = Partial<{ finding: string; owner: string; screenshotLinks: string[]; retestResult: string }>;
+
+export async function updateLineEvidence(
   auditId: string,
-  input: { page: string; element: string },
+  checkNumber: number,
+  bullet: number,
+  patch: LineEvidence,
   actor: Actor,
 ): Promise<ActionResult> {
+  if (actor.role !== "PM") return fail("Only the Technical PM can edit guide lines.");
+  if (!lineDef(checkNumber, bullet)) return fail("Unknown guide line.");
   const err = await assertEditable(auditId);
   if (err) return fail(err);
-  if (!input.page.trim()) return fail("Page is required.");
-  await prisma.coverageItem.create({
-    data: { auditId, page: input.page.trim(), element: input.element.trim() },
+  const data = {
+    ...(patch.finding !== undefined ? { finding: patch.finding.trim() } : {}),
+    ...(patch.owner !== undefined ? { owner: patch.owner.trim() } : {}),
+    ...(patch.retestResult !== undefined ? { retestResult: patch.retestResult.trim() } : {}),
+    ...(patch.screenshotLinks ? { screenshotLinks: patch.screenshotLinks.map((l) => l.trim()).filter(Boolean) } : {}),
+  };
+  await prisma.bulletMark.upsert({
+    where: { auditId_checkNumber_bullet: { auditId, checkNumber, bullet } },
+    create: { auditId, checkNumber, bullet, ...data },
+    update: data,
   });
-  await syncStage(auditId, actor);
-  refresh();
-  return ok;
-}
-
-export async function updateCoverage(
-  id: string,
-  patch: Partial<{ desktopTested: boolean; mobileTested: boolean }>,
-  actor: Actor,
-): Promise<ActionResult> {
-  const item = await prisma.coverageItem.findUnique({ where: { id } });
-  if (!item) return fail("Coverage row not found.");
-  const err = await assertEditable(item.auditId);
-  if (err) return fail(err);
-  await prisma.coverageItem.update({ where: { id }, data: patch });
-  await syncStage(item.auditId, actor);
-  refresh();
-  return ok;
-}
-
-export async function deleteCoverage(id: string, actor: Actor): Promise<ActionResult> {
-  const item = await prisma.coverageItem.findUnique({ where: { id } });
-  if (!item) return fail("Coverage row not found.");
-  const err = await assertEditable(item.auditId);
-  if (err) return fail(err);
-  await prisma.coverageItem.delete({ where: { id } });
-  await syncStage(item.auditId, actor);
   refresh();
   return ok;
 }
@@ -218,6 +187,8 @@ export async function resubmitToBree(auditId: string, actor: Actor, comment: str
   if (actor.role !== "PM") return fail("Only the Technical PM can resubmit.");
   const err = await assertEditable(auditId);
   if (err) return fail(err);
+  const marks = await prisma.bulletMark.findMany({ where: { auditId } });
+  if (!summarize(marks).stage2Done) return fail("Fix and retest every failed line before resubmitting.");
   await prisma.$transaction([
     prisma.audit.update({ where: { id: auditId }, data: { changesRequested: false } }),
     prisma.auditEvent.create({
@@ -277,9 +248,9 @@ export async function requestChanges(
   await prisma.$transaction([
     ...(reopenChecks.length
       ? [
-          prisma.checkResult.updateMany({
-            where: { auditId, checkNumber: { in: reopenChecks } },
-            data: { status: "RETEST" },
+          prisma.bulletMark.updateMany({
+            where: { auditId, checkNumber: { in: reopenChecks }, NOT: { firstPass: null } },
+            data: { retest: "CROSS" },
           }),
         ]
       : []),
@@ -293,7 +264,7 @@ export async function requestChanges(
         comment:
           comment.trim() +
           (reopenChecks.length
-            ? `\n\nReopened checks: ${reopenChecks.map((n) => String(n).padStart(2, "0")).join(", ")}`
+            ? `\n\nReopened cards: ${reopenChecks.map((n) => String(n).padStart(2, "0")).join(", ")}`
             : ""),
         fromStage: from,
         toStage: "FIX_RETEST",
